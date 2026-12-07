@@ -20,6 +20,11 @@
 .PARAMETER Detailed
     Muestra información detallada de cada certificado encontrado.
 
+.PARAMETER RemoveBrowsers
+    Elimina también el certificado de la configuración de Mozilla Firefox
+    (política policies.json). En modo interactivo se pregunta igualmente si no
+    se especifica este parámetro. Requiere privilegios de administrador.
+
 .EXAMPLE
     .\uninstall-windows.ps1
     Desinstalación interactiva del almacén del equipo (requiere elevación).
@@ -30,7 +35,7 @@
 
 .NOTES
     Proyecto    : fgtech-pki
-    Versión     : 0.1
+    Versión     : 0.2
     Fecha       : 20261207
     Programador : Francisco Javier Sánchez Galián
     Web         : https://fgtech.es
@@ -47,7 +52,9 @@ param(
 
     [switch]$Unattended,
 
-    [switch]$Detailed
+    [switch]$Detailed,
+
+    [switch]$RemoveBrowsers
 )
 
 Set-StrictMode -Version 2.0
@@ -108,6 +115,97 @@ function Test-IsAdmin {
     return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# -----------------------------------------------------------------------------
+#  Limpieza opcional en navegadores (Firefox vía política de empresa).
+#  Chrome y Edge usan el almacén de Windows: dejan de confiar al eliminar el
+#  certificado del sistema.
+# -----------------------------------------------------------------------------
+# Devuelve el directorio de instalación de Firefox, o $null si no se encuentra.
+function Get-FirefoxInstallDir {
+    $candidates = @()
+    foreach ($reg in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe'
+    )) {
+        try {
+            $exe = (Get-ItemProperty -Path $reg -ErrorAction Stop).'(default)'
+            if ($exe) { $candidates += (Split-Path -Parent $exe) }
+        }
+        catch { }
+    }
+    $candidates += (Join-Path $env:ProgramFiles 'Mozilla Firefox')
+    if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Mozilla Firefox') }
+    foreach ($dir in $candidates) {
+        if ($dir -and (Test-Path (Join-Path $dir 'firefox.exe'))) { return $dir }
+    }
+    return $null
+}
+
+# Elimina nuestra ruta de distribution\policies.json (Certificates.Install).
+function Remove-FirefoxPolicy {
+    param([string]$FirefoxDir, [string]$CertPemPath)
+    $policyFile = Join-Path (Join-Path $FirefoxDir 'distribution') 'policies.json'
+    if (-not (Test-Path $policyFile)) { return $false }
+    try { $doc = Get-Content -LiteralPath $policyFile -Raw | ConvertFrom-Json } catch { return $false }
+    if ($null -eq $doc.policies) { return $false }
+    if (-not ($doc.policies.PSObject.Properties.Name -contains 'Certificates')) { return $false }
+    if (-not ($doc.policies.Certificates.PSObject.Properties.Name -contains 'Install')) { return $false }
+
+    $remaining = @($doc.policies.Certificates.Install | Where-Object { $_ -ne $CertPemPath })
+    if ($remaining.Count -gt 0) {
+        $doc.policies.Certificates | Add-Member -NotePropertyName 'Install' -NotePropertyValue $remaining -Force
+    }
+    else {
+        $doc.policies.Certificates.PSObject.Properties.Remove('Install')
+        if ($doc.policies.Certificates.PSObject.Properties.Name.Count -eq 0) {
+            $doc.policies.PSObject.Properties.Remove('Certificates')
+        }
+    }
+    $json = $doc | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($policyFile, $json, [System.Text.UTF8Encoding]::new($false))
+    return $true
+}
+
+# Elimina el certificado de los navegadores (según flag/prompt).
+function Invoke-BrowserRemove {
+    Write-Step 'Navegadores'
+    Write-Info 'Chrome y Edge usan el almacén de Windows: dejan de confiar al eliminarlo del sistema.'
+
+    $do = $false
+    if ($RemoveBrowsers) { $do = $true }
+    elseif ($Unattended) {
+        Write-Info 'Firefox no modificado (use -RemoveBrowsers para limpiarlo en modo desatendido).'
+        return
+    }
+    else {
+        $resp = Read-Host '¿Desea eliminar el certificado de la configuración de Mozilla Firefox? (S/N)'
+        if ($resp -match '^(s|si|sí|y|yes)$') { $do = $true }
+    }
+    if (-not $do) { return }
+
+    $ffDir = Get-FirefoxInstallDir
+    if (-not $ffDir) { Write-Warn 'No se detectó Mozilla Firefox instalado; se omite.'; return }
+    if (-not (Test-IsAdmin)) {
+        Write-Warn 'La configuración de Firefox requiere privilegios de administrador; se omite.'
+        return
+    }
+
+    $pemPath = Join-Path (Join-Path $env:ProgramData 'FG Tech Software\PKI') 'fgtech-root-ca.crt'
+    try {
+        $changed = Remove-FirefoxPolicy -FirefoxDir $ffDir -CertPemPath $pemPath
+        if ($changed) { Write-Ok 'Política de Firefox actualizada (certificado eliminado).' }
+        else { Write-Info 'No se encontró una política de Firefox que referencie este certificado.' }
+        if (Test-Path $pemPath) {
+            Remove-Item -LiteralPath $pemPath -Force -ErrorAction SilentlyContinue
+            Write-Info 'Copia PEM persistente eliminada.'
+        }
+        Write-Info 'Nota: si Firefox ya importó el certificado en un perfil, puede seguir presente; restablézcalo si fuera necesario.'
+    }
+    catch {
+        Write-Warn "No se pudo limpiar la configuración de Firefox: $($_.Exception.Message)"
+    }
+}
+
 
 # -----------------------------------------------------------------------------
 #  Programa principal
@@ -149,7 +247,9 @@ try {
     }
 
     if ($foundCerts.Count -eq 0) {
-        Write-Ok "El certificado no está instalado en $storePath. No hay nada que desinstalar."
+        Write-Ok "El certificado no está instalado en $storePath. No hay nada que desinstalar del sistema."
+        # Aun así, ofrecer limpiar la configuración de Firefox.
+        Invoke-BrowserRemove
         $exitCode = $script:ExitOk
         return
     }
@@ -193,6 +293,9 @@ try {
         Fail $script:ExitGeneric 'La verificación ha fallado: el certificado sigue presente en el almacén.'
     }
     Write-Ok 'Desinstalación verificada correctamente.'
+
+    # Limpieza opcional en navegadores (Firefox vía política; Chrome/Edge ya cubiertos)
+    Invoke-BrowserRemove
 
     Write-Host ''
     Write-Host 'Desinstalación completada con éxito.' -ForegroundColor Green

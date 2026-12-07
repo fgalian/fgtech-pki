@@ -12,6 +12,11 @@
     Compatible con Windows PowerShell 5.1 y PowerShell 7+ sobre Windows 10,
     Windows 11 y Windows Server.
 
+    Opcionalmente permite importar el certificado en Mozilla Firefox mediante
+    una política de empresa (policies.json). Chrome y Edge usan el almacén de
+    certificados de Windows, por lo que lo confían automáticamente tras la
+    instalación en el sistema.
+
 .PARAMETER Store
     Almacén destino: 'LocalMachine' (equipo, por defecto, requiere ser
     administrador) o 'CurrentUser' (usuario actual).
@@ -21,6 +26,11 @@
 
 .PARAMETER Detailed
     Muestra información detallada del certificado y de cada comprobación.
+
+.PARAMETER ImportBrowsers
+    Importa también el certificado en Mozilla Firefox (mediante policies.json).
+    En modo interactivo se pregunta igualmente si no se especifica este parámetro.
+    Requiere privilegios de administrador.
 
 .PARAMETER CertificateUrl
     URL alternativa de descarga (debe ser HTTPS).
@@ -35,7 +45,7 @@
 
 .NOTES
     Proyecto    : fgtech-pki
-    Versión     : 0.1
+    Versión     : 0.2
     Fecha       : 20261207
     Programador : Francisco Javier Sánchez Galián
     Web         : https://fgtech.es
@@ -57,6 +67,8 @@ param(
     [switch]$Unattended,
 
     [switch]$Detailed,
+
+    [switch]$ImportBrowsers,
 
     [string]$CertificateUrl = 'https://raw.githubusercontent.com/fgalian/fgtech-pki/main/certificates/fgtech-root-ca.cer'
 )
@@ -150,6 +162,117 @@ function Show-CertificateDetails {
     Write-Info "Válido hasta     : $($Certificate.NotAfter.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC"
     Write-Info "Firma            : $($Certificate.SignatureAlgorithm.FriendlyName)"
     Write-Info "Huella SHA-256   : $(Get-Sha256Fingerprint -Certificate $Certificate)"
+}
+
+# -----------------------------------------------------------------------------
+#  Importación opcional en navegadores (Firefox vía política de empresa).
+#  Chrome y Edge usan el almacén de certificados de Windows y no requieren acción.
+# -----------------------------------------------------------------------------
+# Devuelve el directorio de instalación de Firefox, o $null si no se encuentra.
+function Get-FirefoxInstallDir {
+    $candidates = @()
+    foreach ($reg in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe'
+    )) {
+        try {
+            $exe = (Get-ItemProperty -Path $reg -ErrorAction Stop).'(default)'
+            if ($exe) { $candidates += (Split-Path -Parent $exe) }
+        }
+        catch { }
+    }
+    $candidates += (Join-Path $env:ProgramFiles 'Mozilla Firefox')
+    if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Mozilla Firefox') }
+    foreach ($dir in $candidates) {
+        if ($dir -and (Test-Path (Join-Path $dir 'firefox.exe'))) { return $dir }
+    }
+    return $null
+}
+
+# Escribe el certificado en formato PEM (UTF-8 sin BOM).
+function Export-CertificatePem {
+    param(
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [string]$Path
+    )
+    $b64 = [Convert]::ToBase64String($Certificate.RawData)
+    $lines = @('-----BEGIN CERTIFICATE-----')
+    for ($i = 0; $i -lt $b64.Length; $i += 64) {
+        $len = [Math]::Min(64, $b64.Length - $i)
+        $lines += $b64.Substring($i, $len)
+    }
+    $lines += '-----END CERTIFICATE-----'
+    $content = ($lines -join "`r`n") + "`r`n"
+    [System.IO.File]::WriteAllText($Path, $content, [System.Text.UTF8Encoding]::new($false))
+}
+
+# Crea/actualiza distribution\policies.json de Firefox con Certificates.Install.
+function Set-FirefoxPolicy {
+    param([string]$FirefoxDir, [string]$CertPemPath)
+    $distDir = Join-Path $FirefoxDir 'distribution'
+    if (-not (Test-Path $distDir)) { New-Item -ItemType Directory -Path $distDir -Force | Out-Null }
+    $policyFile = Join-Path $distDir 'policies.json'
+
+    $doc = $null
+    if (Test-Path $policyFile) {
+        try { $doc = Get-Content -LiteralPath $policyFile -Raw | ConvertFrom-Json } catch { $doc = $null }
+    }
+    if ($null -eq $doc) { $doc = [pscustomobject]@{} }
+    if (-not ($doc.PSObject.Properties.Name -contains 'policies')) {
+        $doc | Add-Member -NotePropertyName 'policies' -NotePropertyValue ([pscustomobject]@{}) -Force
+    }
+    if (-not ($doc.policies.PSObject.Properties.Name -contains 'Certificates')) {
+        $doc.policies | Add-Member -NotePropertyName 'Certificates' -NotePropertyValue ([pscustomobject]@{}) -Force
+    }
+    $install = @()
+    if ($doc.policies.Certificates.PSObject.Properties.Name -contains 'Install') {
+        $install = @($doc.policies.Certificates.Install)
+    }
+    if (-not ($install -contains $CertPemPath)) { $install += $CertPemPath }
+    $doc.policies.Certificates | Add-Member -NotePropertyName 'Install' -NotePropertyValue $install -Force
+
+    $json = $doc | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($policyFile, $json, [System.Text.UTF8Encoding]::new($false))
+}
+
+# Importa el certificado en los navegadores (según flag/prompt).
+function Invoke-BrowserImport {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+
+    Write-Step 'Navegadores'
+    Write-Info 'Chrome y Edge usan el almacén de certificados de Windows: ya confían en este certificado.'
+
+    $do = $false
+    if ($ImportBrowsers) { $do = $true }
+    elseif ($Unattended) {
+        Write-Info 'Firefox no modificado (use -ImportBrowsers para configurarlo en modo desatendido).'
+        return
+    }
+    else {
+        $resp = Read-Host '¿Desea importar el certificado en Mozilla Firefox? (S/N)'
+        if ($resp -match '^(s|si|sí|y|yes)$') { $do = $true }
+    }
+    if (-not $do) { return }
+
+    $ffDir = Get-FirefoxInstallDir
+    if (-not $ffDir) { Write-Warn 'No se detectó Mozilla Firefox instalado; se omite.'; return }
+    if (-not (Test-IsAdmin)) {
+        Write-Warn 'La configuración de Firefox requiere privilegios de administrador; se omite.'
+        return
+    }
+
+    try {
+        $pkiDir = Join-Path $env:ProgramData 'FG Tech Software\PKI'
+        if (-not (Test-Path $pkiDir)) { New-Item -ItemType Directory -Path $pkiDir -Force | Out-Null }
+        $pemPath = Join-Path $pkiDir 'fgtech-root-ca.crt'
+        Export-CertificatePem -Certificate $Certificate -Path $pemPath
+        Set-FirefoxPolicy -FirefoxDir $ffDir -CertPemPath $pemPath
+        Write-Ok "Firefox configurado para confiar en el certificado (política en $(Join-Path $ffDir 'distribution\policies.json'))."
+        Write-Info 'El certificado se aplicará al reiniciar Firefox.'
+    }
+    catch {
+        Write-Warn "No se pudo configurar Firefox: $($_.Exception.Message)"
+    }
 }
 
 
@@ -274,6 +397,8 @@ try {
         Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
     if ($existing) {
         Write-Ok "El certificado ya está instalado en $storePath. No se realizan cambios."
+        # Aun así, permitir configurar el navegador Firefox si procede.
+        Invoke-BrowserImport -Certificate $cert
         $exitCode = $script:ExitOk
         return
     }
@@ -317,6 +442,9 @@ try {
         Fail $script:ExitGeneric 'La verificación posterior a la instalación ha fallado: el certificado no está presente.'
     }
     Write-Ok 'Instalación verificada correctamente.'
+
+    # Importación opcional en navegadores (Firefox vía política; Chrome/Edge ya cubiertos)
+    Invoke-BrowserImport -Certificate $cert
 
     Write-Host ''
     Write-Host 'Instalación completada con éxito.' -ForegroundColor Green

@@ -197,9 +197,15 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\install-windows.ps1" 
 | `-Store CurrentUser` | Almacén del usuario actual (no requiere administrador). |
 | `-Unattended` | Instalación desatendida, sin confirmación. |
 | `-Detailed` | Muestra información detallada del certificado. |
+| `-ImportBrowsers` | Importa también el certificado en **Mozilla Firefox** (vía `policies.json`; requiere administrador). |
 | `-CertificateUrl <url>` | URL alternativa de descarga (debe ser HTTPS). |
 
 > Para instalar en el almacén del equipo, abra PowerShell **como administrador**.
+
+> 🌐 **Navegadores (Windows):** Chrome y Edge usan el almacén de certificados de
+> Windows y confían en el certificado automáticamente tras instalarlo en el
+> sistema. Firefox usa su propio almacén; el script le **preguntará** si desea
+> configurarlo y, con `-ImportBrowsers`, lo hace de forma desatendida.
 
 ### 🐧 Linux (Bash)
 
@@ -232,8 +238,15 @@ sudo bash /tmp/install-linux.sh --yes
 | Parámetro | Descripción |
 | --- | --- |
 | `-y`, `--yes` | Instalación desatendida, sin confirmación. |
+| `-b`, `--browsers` | Importa también el certificado en los navegadores del usuario (**Chrome/Chromium** y **Firefox**) vía NSS. |
 | `--url <url>` | URL alternativa de descarga (debe ser HTTPS). |
 | `-h`, `--help` | Muestra la ayuda. |
+
+> 🌐 **Navegadores (Linux):** en modo interactivo el script **preguntará** si
+> desea importar el certificado en Chrome/Chromium y Firefox (requiere
+> `certutil`, de los paquetes `libnss3-tools` en Debian/Ubuntu/Mint o `nss-tools`
+> en Fedora/RHEL/Rocky/Alma). En modo desatendido (`--yes`) **no** se tocan los
+> navegadores salvo que indique `--browsers`.
 
 > Requiere privilegios de **root** (`sudo`). El script comprueba las dependencias
 > (`openssl`, `curl`/`wget` y la herramienta de actualización de cada distro)
@@ -413,6 +426,10 @@ En Linux, **Chrome y Chromium pueden usar un almacén de confianza propio**
 (`update-ca-certificates` / `update-ca-trust`), normalmente es suficiente. Si su
 distribución no lo propaga, puede importarlo en el almacén NSS del usuario:
 
+> 💡 El instalador automático (`install-linux.sh`, opción `--browsers` o la
+> confirmación interactiva) **puede hacerlo por usted** en Chrome/Chromium y
+> Firefox.
+
 ```bash
 # Importación en el almacén NSS del usuario actual (Chrome/Chromium en Linux)
 certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n "FG Tech Software Root CA" \
@@ -432,6 +449,9 @@ sistema (véanse las secciones anteriores).
 Firefox mantiene un **almacén de confianza propio (NSS)** y **no** usa por
 defecto el del sistema operativo. Es necesario importar el certificado
 manualmente o mediante políticas corporativas:
+
+> 💡 El instalador automático puede configurarlo por usted: en Linux con
+> `--browsers` (NSS); en Windows con `-ImportBrowsers` (política `policies.json`).
 
 **Interfaz gráfica:** *Ajustes* → *Privacidad y seguridad* → *Certificados* →
 *Ver certificados* → pestaña **Autoridades** → *Importar* → seleccione
@@ -582,14 +602,22 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\uninstall-windows.ps1
 
 # Desatendida, almacén del usuario actual
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\uninstall-windows.ps1" -Store CurrentUser -Unattended
+
+# Eliminar también de la configuración de Firefox (desatendido)
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\uninstall-windows.ps1" -RemoveBrowsers -Unattended
 ```
 
 ### 🐧 Linux (script)
 
 ```bash
-sudo bash /tmp/uninstall-linux.sh          # interactiva
-sudo bash /tmp/uninstall-linux.sh --yes    # desatendida
+sudo bash /tmp/uninstall-linux.sh                    # interactiva
+sudo bash /tmp/uninstall-linux.sh --yes              # desatendida (sistema)
+sudo bash /tmp/uninstall-linux.sh --yes --browsers   # desatendida + navegadores
 ```
+
+> En modo interactivo se pregunta si desea eliminar también el certificado de los
+> navegadores (Chrome/Chromium y Firefox). Con `-RemoveBrowsers` (Windows) o
+> `--browsers` (Linux) se hace de forma desatendida.
 
 ### 🧰 Desinstalación manual
 

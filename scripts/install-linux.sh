@@ -6,7 +6,7 @@
 #  en el almacén de confianza del sistema en distribuciones Linux.
 # -----------------------------------------------------------------------------
 #  Proyecto    : fgtech-pki
-#  Versión     : 0.1
+#  Versión     : 0.2
 #  Fecha       : 20261207
 #  Programador : Francisco Javier Sánchez Galián
 #  Web         : https://fgtech.es
@@ -87,25 +87,156 @@ del sistema. Requiere privilegios de superusuario (root).
 
 Opciones:
   -y, --yes        Instalación desatendida (no solicita confirmación).
+  -b, --browsers   Importa también el certificado en los navegadores del
+                   usuario (Chrome/Chromium y Firefox) vía NSS.
       --url URL    URL alternativa de descarga del certificado (HTTPS).
   -h, --help       Muestra esta ayuda y finaliza.
 
+Nota: en modo interactivo se le preguntará si desea importar en navegadores.
+      En modo desatendido (--yes) NO se tocan los navegadores salvo que
+      indique --browsers.
+
 Ejemplo:
-  sudo ./install-linux.sh            # instalación interactiva
-  sudo ./install-linux.sh --yes      # instalación desatendida
+  sudo ./install-linux.sh                 # instalación interactiva
+  sudo ./install-linux.sh --yes           # instalación desatendida (sistema)
+  sudo ./install-linux.sh --yes --browsers  # desatendida + navegadores
 EOF
+}
+
+# -----------------------------------------------------------------------------
+#  Importación del certificado en navegadores basados en NSS (Chrome/Chromium
+#  y Firefox). Requiere 'certutil' (paquete libnss3-tools / nss-tools).
+# -----------------------------------------------------------------------------
+readonly BROWSER_CERT_NICK="FG Tech Software Root CA"
+
+# Ejecuta un comando como el usuario de escritorio para que los ficheros NSS
+# creados/modificados le pertenezcan (no a root).
+run_as_target() {
+  if [ "$(id -u)" -eq 0 ] && [ -n "${TARGET_USER:-}" ] && [ "$TARGET_USER" != "root" ]; then
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "$TARGET_USER" -- "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+      sudo -u "$TARGET_USER" -- "$@"
+    else
+      "$@"
+    fi
+  else
+    "$@"
+  fi
+}
+
+# Determina el usuario de escritorio (el que invocó sudo) y su directorio HOME.
+resolve_target_user() {
+  TARGET_USER="${SUDO_USER:-}"
+  TARGET_HOME=""
+  if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+    TARGET_USER=""
+    return 1
+  fi
+  TARGET_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6 || true)"
+  [ -n "$TARGET_HOME" ] || TARGET_HOME="/home/${TARGET_USER}"
+  return 0
+}
+
+# Añade el certificado a una base de datos NSS concreta.
+#   $1 = especificación para 'certutil -d' (p. ej. sql:/ruta/nssdb)
+#   $2 = etiqueta legible del navegador/perfil
+nss_add_cert() {
+  local dbspec="$1" label="$2"
+  if run_as_target certutil -d "$dbspec" -A -t "C,," -n "$BROWSER_CERT_NICK" -i "${TMP_FILE}" >/dev/null 2>&1; then
+    log_ok "Importado en ${label}."
+  else
+    log_warn "No se pudo importar en ${label} (puede requerir cerrar el navegador)."
+  fi
+}
+
+# Importa el certificado (${TMP_FILE}, PEM) en Chrome/Chromium y Firefox.
+import_browsers() {
+  local chrome_nss ff_dir prof found_ff=0
+  chrome_nss="${TARGET_HOME}/.pki/nssdb"
+
+  # --- Chrome / Chromium (NSS en ~/.pki/nssdb) ---
+  if [ ! -f "${chrome_nss}/cert9.db" ]; then
+    run_as_target mkdir -p "${chrome_nss}" 2>/dev/null || true
+    run_as_target certutil -d "sql:${chrome_nss}" -N --empty-password >/dev/null 2>&1 || true
+  fi
+  if [ -f "${chrome_nss}/cert9.db" ]; then
+    nss_add_cert "sql:${chrome_nss}" "Chrome/Chromium (~/.pki/nssdb)"
+  else
+    log_warn "No se pudo crear/preparar la base NSS de Chrome/Chromium."
+  fi
+
+  # --- Firefox (NSS por perfil en ~/.mozilla/firefox/*/) ---
+  ff_dir="${TARGET_HOME}/.mozilla/firefox"
+  if [ -d "$ff_dir" ]; then
+    for prof in "$ff_dir"/*/; do
+      [ -d "$prof" ] || continue
+      prof="${prof%/}"
+      if [ -f "${prof}/cert9.db" ]; then
+        nss_add_cert "sql:${prof}" "Firefox ($(basename "$prof"))"
+        found_ff=1
+      elif [ -f "${prof}/cert8.db" ]; then
+        nss_add_cert "${prof}" "Firefox ($(basename "$prof"))"
+        found_ff=1
+      fi
+    done
+  fi
+  if [ "$found_ff" -eq 0 ]; then
+    log_info "No se encontraron perfiles de Firefox con certificados para ${TARGET_USER}."
+  fi
+
+  # Si se ejecutó como root sin poder cambiar de usuario, ajustar propietario.
+  if [ "$(id -u)" -eq 0 ] && [ -n "${TARGET_USER:-}" ] && [ "$TARGET_USER" != "root" ] \
+     && ! command -v runuser >/dev/null 2>&1 && ! command -v sudo >/dev/null 2>&1; then
+    chown -R "${TARGET_USER}:${TARGET_USER}" "${chrome_nss}" 2>/dev/null || true
+  fi
+}
+
+# Decide (según flags/prompt) si importar en navegadores y lo hace.
+maybe_import_browsers() {
+  local do_import=0 reply=""
+  if [ "${IMPORT_BROWSERS:-0}" -eq 1 ]; then
+    do_import=1
+  elif [ "${ASSUME_YES:-0}" -eq 1 ]; then
+    log_info "Navegadores no modificados (use --browsers para importarlos en modo desatendido)."
+    return 0
+  else
+    if ! resolve_target_user; then
+      log_warn "No se pudo determinar el usuario de escritorio; ejecute con 'sudo' desde su sesión para importar en navegadores."
+      return 0
+    fi
+    printf '%s¿Desea importar el certificado en los navegadores (Chrome/Chromium, Firefox) del usuario %s? [s/N]: %s' \
+      "$C_YELLOW" "$TARGET_USER" "$C_RESET"
+    if [ -r /dev/tty ]; then read -r reply </dev/tty || reply=""; else read -r reply || reply=""; fi
+    case "$reply" in
+      s|S|si|Si|SI|y|Y|yes|YES) do_import=1 ;;
+      *) do_import=0 ;;
+    esac
+  fi
+  [ "$do_import" -eq 1 ] || return 0
+
+  if ! command -v certutil >/dev/null 2>&1; then
+    log_warn "No se encontró 'certutil'. Instale 'libnss3-tools' (Debian/Ubuntu/Mint) o 'nss-tools' (Fedora/RHEL/Rocky/Alma) para importar en navegadores."
+    return 0
+  fi
+  resolve_target_user || { log_warn "No se pudo determinar el usuario destino."; return 0; }
+
+  log_step "Importando el certificado en los navegadores del usuario ${TARGET_USER}..."
+  import_browsers
 }
 
 # -----------------------------------------------------------------------------
 #  Parseo de argumentos
 # -----------------------------------------------------------------------------
 ASSUME_YES=0
+IMPORT_BROWSERS=0
 CERT_URL_OVERRIDE=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -y|--yes) ASSUME_YES=1 ;;
-    --url)    shift; CERT_URL_OVERRIDE="${1:-}" ;;
-    -h|--help) usage; exit "$EXIT_OK" ;;
+    -y|--yes)      ASSUME_YES=1 ;;
+    -b|--browsers) IMPORT_BROWSERS=1 ;;
+    --url)         shift; CERT_URL_OVERRIDE="${1:-}" ;;
+    -h|--help)     usage; exit "$EXIT_OK" ;;
     *) die "$EXIT_GENERIC" "Opción no reconocida: $1 (use --help)" ;;
   esac
   shift
@@ -310,14 +441,18 @@ INSTALLED_FP="$(openssl x509 -in "$CERT_DEST" -noout -fingerprint -sha256 2>/dev
   | sed -e 's/^.*=//' -e 's/://g' | tr 'A-F' 'a-f' || true)"
 [ "$INSTALLED_FP" = "$EXPECTED_FP" ] || die "$EXIT_GENERIC" "La verificación posterior a la instalación ha fallado."
 
+# Importación opcional en navegadores basados en NSS (Chrome/Chromium y Firefox)
+maybe_import_browsers
+
 printf '\n%s✔ Instalación completada con éxito.%s\n' "$C_GREEN" "$C_RESET"
 cat <<EOF
    Certificado : ${EXPECTED_CN}
    Huella      : ${EXPECTED_FP}
    Ubicación   : ${CERT_DEST}
 
-   Nota: Chrome/Chromium y Firefox pueden utilizar almacenes de confianza
-   propios. Consulte el README para instalarlos en esos navegadores.
+   Nota: Chrome/Chromium y Firefox usan almacenes NSS propios. La importación
+   en navegadores es opcional (opción --browsers o confirmación interactiva).
+   Consulte el README para gestionarla manualmente.
 EOF
 exit "$EXIT_OK"
 

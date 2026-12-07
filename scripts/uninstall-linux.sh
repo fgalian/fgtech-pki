@@ -6,7 +6,7 @@
 #  del almacén de confianza del sistema en distribuciones Linux.
 # -----------------------------------------------------------------------------
 #  Proyecto    : fgtech-pki
-#  Versión     : 0.1
+#  Versión     : 0.2
 #  Fecha       : 20261207
 #  Programador : Francisco Javier Sánchez Galián
 #  Web         : https://fgtech.es
@@ -62,23 +62,135 @@ Elimina el certificado raíz de FG Tech Software del almacén de confianza del
 sistema. Requiere privilegios de superusuario (root).
 
 Opciones:
-  -y, --yes    Desinstalación desatendida (no solicita confirmación).
-  -h, --help   Muestra esta ayuda y finaliza.
+  -y, --yes        Desinstalación desatendida (no solicita confirmación).
+  -b, --browsers   Elimina también el certificado de los navegadores del
+                   usuario (Chrome/Chromium y Firefox) vía NSS.
+  -h, --help       Muestra esta ayuda y finaliza.
+
+Nota: en modo interactivo se le preguntará si desea eliminarlo de los navegadores.
+      En modo desatendido (--yes) NO se tocan los navegadores salvo que indique
+      --browsers.
 
 Ejemplo:
-  sudo ./uninstall-linux.sh           # desinstalación interactiva
-  sudo ./uninstall-linux.sh --yes     # desinstalación desatendida
+  sudo ./uninstall-linux.sh                 # desinstalación interactiva
+  sudo ./uninstall-linux.sh --yes           # desinstalación desatendida (sistema)
+  sudo ./uninstall-linux.sh --yes --browsers  # desatendida + navegadores
 EOF
+}
+
+# -----------------------------------------------------------------------------
+#  Eliminación del certificado en navegadores basados en NSS (Chrome/Chromium
+#  y Firefox). Requiere 'certutil' (paquete libnss3-tools / nss-tools).
+# -----------------------------------------------------------------------------
+readonly BROWSER_CERT_NICK="FG Tech Software Root CA"
+
+# Ejecuta un comando como el usuario de escritorio (no como root).
+run_as_target() {
+  if [ "$(id -u)" -eq 0 ] && [ -n "${TARGET_USER:-}" ] && [ "$TARGET_USER" != "root" ]; then
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "$TARGET_USER" -- "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+      sudo -u "$TARGET_USER" -- "$@"
+    else
+      "$@"
+    fi
+  else
+    "$@"
+  fi
+}
+
+# Determina el usuario de escritorio (el que invocó sudo) y su directorio HOME.
+resolve_target_user() {
+  TARGET_USER="${SUDO_USER:-}"
+  TARGET_HOME=""
+  if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+    TARGET_USER=""
+    return 1
+  fi
+  TARGET_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6 || true)"
+  [ -n "$TARGET_HOME" ] || TARGET_HOME="/home/${TARGET_USER}"
+  return 0
+}
+
+# Elimina el certificado de Chrome/Chromium y Firefox (por apodo/NICK).
+remove_browsers() {
+  local chrome_nss ff_dir prof found=0
+  chrome_nss="${TARGET_HOME}/.pki/nssdb"
+
+  if [ -f "${chrome_nss}/cert9.db" ]; then
+    if run_as_target certutil -d "sql:${chrome_nss}" -D -n "$BROWSER_CERT_NICK" >/dev/null 2>&1; then
+      log_ok "Eliminado de Chrome/Chromium."
+    else
+      log_info "No estaba presente en Chrome/Chromium."
+    fi
+    found=1
+  fi
+
+  ff_dir="${TARGET_HOME}/.mozilla/firefox"
+  if [ -d "$ff_dir" ]; then
+    for prof in "$ff_dir"/*/; do
+      [ -d "$prof" ] || continue
+      prof="${prof%/}"
+      if [ -f "${prof}/cert9.db" ]; then
+        run_as_target certutil -d "sql:${prof}" -D -n "$BROWSER_CERT_NICK" >/dev/null 2>&1 \
+          && log_ok "Eliminado de Firefox ($(basename "$prof"))." || true
+        found=1
+      elif [ -f "${prof}/cert8.db" ]; then
+        run_as_target certutil -d "${prof}" -D -n "$BROWSER_CERT_NICK" >/dev/null 2>&1 \
+          && log_ok "Eliminado de Firefox ($(basename "$prof"))." || true
+        found=1
+      fi
+    done
+  fi
+
+  if [ "$found" -eq 0 ]; then
+    log_info "No se encontraron bases NSS de navegadores para ${TARGET_USER}."
+  fi
+}
+
+# Decide (según flags/prompt) si eliminar de navegadores y lo hace.
+maybe_remove_browsers() {
+  local do_remove=0 reply=""
+  if [ "${REMOVE_BROWSERS:-0}" -eq 1 ]; then
+    do_remove=1
+  elif [ "${ASSUME_YES:-0}" -eq 1 ]; then
+    log_info "Navegadores no modificados (use --browsers para desinstalarlos en modo desatendido)."
+    return 0
+  else
+    if ! resolve_target_user; then
+      log_warn "No se pudo determinar el usuario de escritorio para limpiar navegadores."
+      return 0
+    fi
+    printf '%s¿Desea eliminar el certificado de los navegadores (Chrome/Chromium, Firefox) del usuario %s? [s/N]: %s' \
+      "$C_YELLOW" "$TARGET_USER" "$C_RESET"
+    if [ -r /dev/tty ]; then read -r reply </dev/tty || reply=""; else read -r reply || reply=""; fi
+    case "$reply" in
+      s|S|si|Si|SI|y|Y|yes|YES) do_remove=1 ;;
+      *) do_remove=0 ;;
+    esac
+  fi
+  [ "$do_remove" -eq 1 ] || return 0
+
+  if ! command -v certutil >/dev/null 2>&1; then
+    log_warn "No se encontró 'certutil' (libnss3-tools / nss-tools); no se pueden limpiar navegadores."
+    return 0
+  fi
+  resolve_target_user || { log_warn "No se pudo determinar el usuario destino."; return 0; }
+
+  log_step "Eliminando el certificado de los navegadores del usuario ${TARGET_USER}..."
+  remove_browsers
 }
 
 # -----------------------------------------------------------------------------
 #  Parseo de argumentos
 # -----------------------------------------------------------------------------
 ASSUME_YES=0
+REMOVE_BROWSERS=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -y|--yes) ASSUME_YES=1 ;;
-    -h|--help) usage; exit "$EXIT_OK" ;;
+    -y|--yes)      ASSUME_YES=1 ;;
+    -b|--browsers) REMOVE_BROWSERS=1 ;;
+    -h|--help)     usage; exit "$EXIT_OK" ;;
     *) die "$EXIT_GENERIC" "Opción no reconocida: $1 (use --help)" ;;
   esac
   shift
@@ -133,7 +245,9 @@ fi
 #  Comprobación de existencia e identidad del certificado
 # -----------------------------------------------------------------------------
 if [ ! -f "$CERT_DEST" ]; then
-  log_ok "El certificado no está instalado en ${CERT_DEST}. No hay nada que desinstalar."
+  log_ok "El certificado no está instalado en ${CERT_DEST}. No hay nada que desinstalar del sistema."
+  # Aun así, ofrecer eliminarlo de los navegadores si estuviera allí.
+  maybe_remove_browsers
   exit "$EXIT_OK"
 fi
 
@@ -186,6 +300,9 @@ fi
 if [ -f "$CERT_DEST" ]; then
   die "$EXIT_GENERIC" "El certificado sigue presente en ${CERT_DEST} tras la desinstalación."
 fi
+
+# Eliminación opcional en navegadores basados en NSS (Chrome/Chromium y Firefox)
+maybe_remove_browsers
 
 printf '\n%s✔ Desinstalación completada con éxito.%s\n' "$C_GREEN" "$C_RESET"
 cat <<EOF
