@@ -22,6 +22,7 @@ scripts de instalación y desinstalación automática para Windows y Linux.
 - [Instalación manual](#-instalación-manual)
 - [Verificación](#-verificación)
 - [Desinstalación](#-desinstalación)
+- [Gestión de certificados mediante MikroTik RouterOS](#-gestión-de-certificados-mediante-mikrotik-routeros)
 - [Seguridad](#-seguridad)
 - [Información corporativa](#-información-corporativa)
 
@@ -667,6 +668,386 @@ de Chrome/Chromium (almacén NSS) o de Firefox (*Autoridades* → *Eliminar*).
 
 ---
 
+
+## 🔧 Gestión de certificados mediante MikroTik RouterOS
+
+Esta sección documenta la **gestión de la autoridad certificadora interna de FG
+Tech Software** mediante **MikroTik RouterOS 7**: creación de la CA, emisión de
+certificados de servidor, firma de solicitudes CSR externas, exportación,
+mantenimiento, renovación y verificación.
+
+> ⚠️ **Documentación de referencia.** Todos los comandos de esta sección se
+> incluyen como documentación técnica (incluida la creación histórica de la CA).
+> **No** deben ejecutarse sobre infraestructura en producción salvo por personal
+> autorizado, y **ninguno se ha ejecutado** para elaborar este documento.
+
+> 🖥️ **Cómo ejecutar los comandos.** Se ejecutan en la **terminal de RouterOS**
+> (WinBox → *New Terminal*, o por SSH) y pueden copiarse y pegarse tal cual. El
+> carácter `\` al final de una línea indica **continuación de línea**.
+
+### 1. Creación de la autoridad certificadora raíz
+
+Así se creó, de forma **histórica**, la autoridad certificadora corporativa
+(nombre interno `LAN-CA`, nombre `FG Tech Software Root CA`):
+
+```routeros
+/certificate
+add name=LAN-CA common-name="FG Tech Software Root CA" \
+    key-size=4096 days-valid=3650 \
+    digest-algorithm=sha256 \
+    key-usage=key-cert-sign,crl-sign
+
+sign LAN-CA
+set LAN-CA trusted=yes
+```
+
+**Parámetros:**
+
+| Parámetro | Valor | Significado |
+| --- | --- | --- |
+| `name` | `LAN-CA` | Nombre interno del objeto en RouterOS. |
+| `common-name` | `FG Tech Software Root CA` | CN del certificado (coincide con el certificado publicado). |
+| `key-size` | `4096` | Longitud de la clave RSA en bits. |
+| `days-valid` | `3650` | Validez en días (≈ 10 años). |
+| `digest-algorithm` | `sha256` | Algoritmo de firma (SHA-256). |
+| `key-usage` | `key-cert-sign,crl-sign` | Usos: firmar certificados y firmar CRL (propio de una CA). |
+
+- **`sign LAN-CA`** autofirma el certificado (lo convierte en CA raíz).
+- **`set LAN-CA trusted=yes`** marca la CA como de confianza para la propia
+  verificación de certificados del router.
+
+> 🚫 **ADVERTENCIA.** Estos comandos son **únicamente documentación histórica**.
+> **No deben ejecutarse** si la autoridad certificadora corporativa ya existe:
+> crear otra CA duplicaría la jerarquía y rompería la confianza establecida. La
+> CA existente **no debe regenerarse**.
+
+---
+
+### 2. Generación de certificados para servidores HTTPS
+
+Ejemplo de certificado para un servidor interno `servidor.lan`:
+
+```routeros
+/certificate
+add name=servidor.lan common-name=servidor.lan \
+    subject-alt-name=DNS:servidor.lan \
+    key-size=2048 days-valid=365 \
+    digest-algorithm=sha256 \
+    key-usage=digital-signature,key-encipherment,tls-server
+
+sign servidor.lan ca=LAN-CA
+```
+
+**Explicación de los parámetros:**
+
+- **`name`**: nombre interno del objeto en RouterOS (no tiene por qué coincidir con el nombre DNS).
+- **`common-name` (CN)**: nombre principal del certificado; normalmente el **nombre DNS** del servidor (`servidor.lan`).
+- **`subject-alt-name` (SAN)**: nombres alternativos del certificado. Es **obligatorio en la práctica**: navegadores y clientes modernos ignoran el CN y validan únicamente el SAN. Formato: `DNS:` para nombres e `IP:` para direcciones.
+- **`key-size`**: tamaño de la clave. `2048` es suficiente para servidores internos; puede usarse `4096` para mayor margen.
+- **`days-valid`**: validez en días (`365` ≈ 1 año).
+- **`digest-algorithm`**: algoritmo de firma (`sha256`).
+- **`key-usage`**: usos de la clave: `digital-signature` y `key-encipherment` para el intercambio TLS, y `tls-server` para servidor TLS.
+- **`ca=LAN-CA`** (en `sign`): indica la **autoridad certificadora emisora**. El certificado queda firmado por la CA raíz.
+
+**Varios nombres o IP en el SAN** (separados por comas):
+
+```routeros
+add name=servidor.lan common-name=servidor.lan \
+    subject-alt-name="DNS:servidor.lan,DNS:www.servidor.lan,IP:192.0.2.10" \
+    key-size=2048 days-valid=365 \
+    digest-algorithm=sha256 \
+    key-usage=digital-signature,key-encipherment,tls-server
+
+sign servidor.lan ca=LAN-CA
+```
+
+> ℹ️ `192.0.2.10` pertenece al rango reservado para documentación (TEST-NET-1) y se
+> usa solo como ejemplo; sustituya por los nombres y direcciones reales de su entorno.
+
+**Certificados individuales frente a *wildcard*:**
+
+| Tipo | Ejemplo CN / SAN | Ventajas | Inconvenientes |
+| --- | --- | --- | --- |
+| **Individual** | `servidor.lan` | Aislamiento por servicio; revocación precisa | Uno por máquina/servicio |
+| **Wildcard** | `*.servidor.lan` | Cubre varios subdominios | Solo un nivel; mayor impacto si se compromete la clave |
+
+> ✅ **Recomendación:** emitir **certificados individuales** por servidor. Facilitan
+> la auditoría, limitan el alcance de una clave comprometida y simplifican la
+> revocación. Reserve los *wildcard* para casos debidamente justificados.
+
+---
+
+### 3. Exportación de certificados de servidor
+
+**Certificado público (formato PEM):**
+
+```routeros
+/certificate export-certificate servidor.lan type=pem
+```
+
+Esto genera en el router el archivo `cert_export_servidor.lan.crt` (solo el
+certificado público, sin clave privada).
+
+**Certificado junto con su clave privada protegida con contraseña:**
+
+```routeros
+/certificate export-certificate servidor.lan \
+    type=pem export-passphrase="CONTRASEÑA_SEGURA"
+```
+
+Genera dos archivos:
+
+| Archivo | Contenido | Uso |
+| --- | --- | --- |
+| `cert_export_servidor.lan.crt` | Certificado público (PEM) | Se entrega al servicio/máquina |
+| `key_export_servidor.lan.key` | Clave privada cifrada (PEM) | Se importa en el servidor (requiere la contraseña) |
+
+**Cómo descargarlos:** en **WinBox → *Files*** aparecen los archivos
+`cert_export_*` y `key_export_*`; arrástrelos a su equipo para descargarlos.
+
+> 🔐 **Nunca** incorpore el archivo `.key` (clave privada) al repositorio público ni
+> lo comparta por canales inseguros. El `.gitignore` del proyecto ya excluye
+> `*.key`, `*.p12` y `*.pfx`. La contraseña de exportación debe tratarse como un
+> secreto.
+
+---
+
+### 4. Firma de solicitudes CSR externas
+
+Muchos dispositivos generan **su propia clave privada** y solo emiten una
+**solicitud de firma (CSR)** que debe firmar la CA. Así la clave privada **nunca
+sale del dispositivo**. Casos habituales:
+
+- **HPE iLO 4, 5 y 6**
+- **Dell iDRAC**
+- **Proxmox VE**
+- **Servidores Linux** (nginx, Apache…)
+- **Servidores Windows** (IIS…)
+- **Dispositivos NAS**
+
+**Procedimiento general:**
+
+1. **Generar el CSR en el propio dispositivo** (para que la clave privada
+   permanezca en él). Ejemplo genérico con OpenSSL:
+
+   ```bash
+   openssl req -new -newkey rsa:2048 -nodes \
+       -keyout servidor.lan.key \
+       -out servidor.lan.csr \
+       -subj "/CN=servidor.lan" \
+       -addext "subjectAltName=DNS:servidor.lan"
+   ```
+
+2. **Verificar el CSR** antes de firmarlo (comprobar CN, SAN y algoritmo):
+
+   ```bash
+   openssl req -in servidor.lan.csr -noout -text
+   ```
+
+3. **Subir el CSR al MikroTik** mediante **WinBox → *Files*** (arrastre el
+   archivo `servidor.lan.csr`).
+
+4. **Firmar el CSR con la CA:**
+
+   ```routeros
+   /certificate sign-certificate-request \
+       file-name=servidor.lan.csr ca=LAN-CA
+   ```
+
+5. **Identificar el certificado firmado por su número de serie.** Pueden existir
+   varios certificados con el mismo nombre, por lo que conviene usar el **número
+   de serie**:
+
+   ```routeros
+   /certificate print detail
+   ```
+
+6. **Exportar el certificado firmado usando su número de serie:**
+
+   ```routeros
+   /certificate export-certificate \
+       [find where serial-number="NUMERO_DE_SERIE"] type=pem
+   ```
+
+> ⚠️ **Varios certificados con el mismo nombre.** Es habitual acumular objetos con
+> el mismo `name`/`common-name`. Para evitar confusiones, identifique y exporte
+> siempre por **número de serie** (`serial-number`), que es único.
+
+---
+
+### 5. Ejemplo práctico: HPE iLO 4
+
+Procedimiento completo para instalar un certificado HTTPS en una controladora
+**HPE iLO 4** firmado por `LAN-CA`:
+
+1. Acceder a **Administration → Security → SSL Certificate** en la interfaz web de iLO.
+2. **Generar el CSR** desde el propio iLO (opción *Custom Certificate* / *Generate CSR*); iLO crea la clave privada internamente.
+3. **Guardar la solicitud** en un archivo `.csr` (descargarla).
+4. **Subir el archivo CSR** al MikroTik (WinBox → *Files*).
+5. **Firmarlo con la CA:**
+
+   ```routeros
+   /certificate sign-certificate-request file-name=ilo.csr ca=LAN-CA
+   ```
+
+6. **Comprobar el nombre DNS y el SAN** del certificado generado:
+
+   ```routeros
+   /certificate print detail where common-name~"ilo"
+   ```
+
+7. **Exportar el certificado firmado** y descargarlo desde *Files*:
+
+   ```routeros
+   /certificate export-certificate [find where serial-number="NUMERO_DE_SERIE"] type=pem
+   ```
+
+8. **Importarlo desde la interfaz de iLO** (misma página *SSL Certificate* → subir el `cert_export_ilo.crt`).
+9. **Reiniciar la controladora iLO** si iLO lo solicita para aplicar el certificado.
+10. **Comprobar la conexión HTTPS** (candado válido; verificación con `openssl s_client`).
+
+> 🔑 **La clave privada permanece dentro de iLO.** No la exporte ni la vuelva a
+> generar: **no** genere un nuevo CSR antes de importar el certificado firmado, o el
+> certificado dejará de corresponder con la clave activa del dispositivo.
+
+---
+
+### 6. Exportación de la autoridad certificadora pública
+
+```routeros
+/certificate export-certificate LAN-CA type=pem
+```
+
+Genera el archivo **`cert_export_LAN-CA.crt`** (certificado **público** de la CA).
+Descárguelo desde **WinBox → *Files*** y, **antes de incorporarlo al
+repositorio**, compruebe su huella digital:
+
+```bash
+openssl x509 -in cert_export_LAN-CA.crt -noout -fingerprint -sha256
+```
+
+Debe coincidir con la huella oficial publicada en la sección
+[Información del certificado](#-información-del-certificado)
+(`11:79:33:77:…:0B:BE:16:1C`). Solo entonces puede añadirse —en formato PEM
+(`.crt`) y DER (`.cer`)— a `certificates/` y actualizar `SHA256SUMS.txt`.
+
+### 7. Copia de seguridad de la autoridad certificadora
+
+Copia **cifrada** de la CA (certificado **y clave privada**) en formato PKCS#12:
+
+```routeros
+/certificate export-certificate LAN-CA \
+    type=pkcs12 export-passphrase="CONTRASEÑA_MUY_SEGURA"
+```
+
+Genera el archivo **`cert_export_LAN-CA.p12`**.
+
+> 🚨 **ADVERTENCIA CRÍTICA.** Este archivo contiene la **clave privada de la
+> autoridad certificadora**. Quien la posea puede **emitir certificados válidos**
+> en nombre de FG Tech Software. **NUNCA** debe publicarse en GitHub ni en ningún
+> repositorio, ni compartirse por canales inseguros.
+>
+> - Consérvelo **cifrado** y en una ubicación **segura y separada** del router
+>   (almacén de secretos o medio offline protegido).
+> - Guarde la contraseña de exportación por separado.
+> - El `.gitignore` excluye `*.p12` y `*.key` como protección adicional.
+
+---
+
+### 8. Consulta y mantenimiento de certificados
+
+**Consultas habituales:**
+
+```routeros
+/certificate print
+/certificate print detail
+/certificate print detail where expired=yes
+```
+
+**Banderas del listado (`Flags:`):**
+
+| Bandera | Significado |
+| --- | --- |
+| `K` | **private-key**: el certificado tiene su clave privada en el router. |
+| `A` | **authority**: es una CA (puede firmar certificados). |
+| `I` | **issued**: certificado emitido/firmado por una CA. |
+| `E` | **expired**: certificado caducado. |
+| `T` | **trusted**: certificado marcado como de confianza (`trusted=yes`). |
+| `R` | **revoked**: certificado revocado. |
+| `L` | **crl**: es una lista de revocación (CRL). |
+| `C` | **smart-card-key**: la clave está en una tarjeta inteligente. |
+
+**Cómo comprobar los datos clave** (en `print detail`):
+
+- **Fecha de caducidad:** campo `invalid-after` (fecha de fin de validez).
+- **Autoridad emisora:** campo `ca` (CA que firmó el certificado).
+- **SAN:** campo `subject-alt-name`.
+- **Número de serie:** campo `serial-number` (identificador único, útil para exportar).
+- **Huella digital:** exporte el certificado y calcule la huella con OpenSSL
+  (ver [apartado 10](#10-verificación-mediante-openssl)).
+
+> 💡 Use `where` para filtrar: `print detail where expired=yes`,
+> `print detail where common-name~"patrón"`, etc.
+
+---
+
+### 9. Renovación de certificados
+
+Renueve los certificados **antes de su caducidad**. Procedimiento recomendado:
+
+1. **Generar un nuevo certificado o CSR** (con la misma clave o con una nueva).
+2. **Firmarlo con la autoridad certificadora existente** (`LAN-CA`).
+3. **Exportarlo** (PEM, o PEM + clave privada).
+4. **Instalarlo en el servidor correspondiente.**
+5. **Verificar su correcto funcionamiento** (cadena, SAN y conexión HTTPS).
+6. **Eliminar el certificado anterior** únicamente cuando se haya comprobado que
+   ya **no se utiliza**.
+
+> ⚠️ **No elimine masivamente certificados caducados** sin comprobar antes sus
+> dependencias (servicios web, VPN, RADIUS…). Un objeto puede figurar como caducado
+> y seguir referenciado por otros servicios.
+
+### 10. Verificación mediante OpenSSL
+
+**Certificados locales:**
+
+```bash
+# Información completa
+openssl x509 -in certificado.crt -noout -text
+
+# Huella digital SHA-256
+openssl x509 -in certificado.crt -noout -fingerprint -sha256
+
+# Validar la cadena contra la CA raíz
+openssl verify -CAfile fgtech-root-ca.crt certificado.crt
+```
+
+**Certificados instalados en servidores (conexión TLS real):**
+
+```bash
+openssl s_client \
+    -connect servidor.lan:443 \
+    -servername servidor.lan \
+    -verify_hostname servidor.lan \
+    -verify_return_error </dev/null
+```
+
+**Cómo interpretar los resultados:**
+
+- `openssl verify` debe devolver **`certificado.crt: OK`**. Cualquier otro mensaje
+  indica un problema de cadena (CA incorrecta, certificado caducado, SAN no
+  coincidente, etc.).
+- En `s_client`, busque **`Verify return code: 0 (ok)`**. Un código distinto de `0`
+  señala un fallo de verificación (certificado no confiable, nombre no
+  coincidente, caducado…).
+- Compruebe que en el bloque del certificado aparecen el **`subject`** y el
+  **`X509v3 Subject Alternative Name`** esperados.
+
+> ℹ️ Para que la verificación tenga éxito, el cliente debe **confiar en `LAN-CA`**
+> (instálela con los scripts de este repositorio). Si utiliza una CA intermedia,
+> añada la cadena con `-untrusted intermedio.pem`.
+
+---
 
 ## 🛡️ Seguridad
 

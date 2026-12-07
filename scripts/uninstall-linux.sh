@@ -103,6 +103,15 @@ run_as_target() {
 resolve_target_user() {
   TARGET_USER="${SUDO_USER:-}"
   TARGET_HOME=""
+  # Si se ejecuta como root sin 'sudo', intentar detectar el usuario de escritorio.
+  if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+    if command -v loginctl >/dev/null 2>&1; then
+      TARGET_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | grep -vE '^(root)?$' | head -n1)"
+    fi
+    if [ -z "$TARGET_USER" ] && command -v who >/dev/null 2>&1; then
+      TARGET_USER="$(who 2>/dev/null | awk '{print $1}' | grep -vE '^(root)?$' | head -n1)"
+    fi
+  fi
   if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
     TARGET_USER=""
     return 1
@@ -115,19 +124,28 @@ resolve_target_user() {
 # Elimina el certificado de Chrome/Chromium y Firefox (por apodo/NICK).
 remove_browsers() {
   local chrome_nss ff_dir prof found=0
-  chrome_nss="${TARGET_HOME}/.pki/nssdb"
 
-  if [ -f "${chrome_nss}/cert9.db" ]; then
-    if run_as_target certutil -d "sql:${chrome_nss}" -D -n "$BROWSER_CERT_NICK" >/dev/null 2>&1; then
-      log_ok "Eliminado de Chrome/Chromium."
-    else
-      log_info "No estaba presente en Chrome/Chromium."
+  # Chrome / Chromium: rutas estándar, Snap y Flatpak
+  for chrome_nss in \
+      "${TARGET_HOME}/.pki/nssdb" \
+      "${TARGET_HOME}/snap/chromium/current/.pki/nssdb" \
+      "${TARGET_HOME}/.var/app/org.chromium.Chromium/.pki/nssdb"; do
+    if [ -f "${chrome_nss}/cert9.db" ]; then
+      if run_as_target certutil -d "sql:${chrome_nss}" -D -n "$BROWSER_CERT_NICK" >/dev/null 2>&1; then
+        log_ok "Eliminado de Chrome/Chromium."
+      else
+        log_info "No estaba presente en Chrome/Chromium."
+      fi
+      found=1
     fi
-    found=1
-  fi
+  done
 
-  ff_dir="${TARGET_HOME}/.mozilla/firefox"
-  if [ -d "$ff_dir" ]; then
+  # Firefox: rutas estándar, Snap y Flatpak
+  for ff_dir in \
+      "${TARGET_HOME}/.mozilla/firefox" \
+      "${TARGET_HOME}/snap/firefox/common/.mozilla/firefox" \
+      "${TARGET_HOME}/.var/app/org.mozilla.firefox/.mozilla/firefox"; do
+    [ -d "$ff_dir" ] || continue
     for prof in "$ff_dir"/*/; do
       [ -d "$prof" ] || continue
       prof="${prof%/}"
@@ -141,7 +159,7 @@ remove_browsers() {
         found=1
       fi
     done
-  fi
+  done
 
   if [ "$found" -eq 0 ]; then
     log_info "No se encontraron bases NSS de navegadores para ${TARGET_USER}."

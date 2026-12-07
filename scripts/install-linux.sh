@@ -129,6 +129,15 @@ run_as_target() {
 resolve_target_user() {
   TARGET_USER="${SUDO_USER:-}"
   TARGET_HOME=""
+  # Si se ejecuta como root sin 'sudo', intentar detectar el usuario de escritorio.
+  if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+    if command -v loginctl >/dev/null 2>&1; then
+      TARGET_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | grep -vE '^(root)?$' | head -n1)"
+    fi
+    if [ -z "$TARGET_USER" ] && command -v who >/dev/null 2>&1; then
+      TARGET_USER="$(who 2>/dev/null | awk '{print $1}' | grep -vE '^(root)?$' | head -n1)"
+    fi
+  fi
   if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
     TARGET_USER=""
     return 1
@@ -152,23 +161,38 @@ nss_add_cert() {
 
 # Importa el certificado (${TMP_FILE}, PEM) en Chrome/Chromium y Firefox.
 import_browsers() {
-  local chrome_nss ff_dir prof found_ff=0
-  chrome_nss="${TARGET_HOME}/.pki/nssdb"
+  local chrome_nss ff_dir prof found_ff=0 chrome_found=0
+  # El fichero temporal lo creó root (0600). El usuario destino debe poder leerlo
+  # (solo contiene el certificado PÚBLICO, no es sensible).
+  chmod 0644 "${TMP_FILE}" 2>/dev/null || true
 
-  # --- Chrome / Chromium (NSS en ~/.pki/nssdb) ---
-  if [ ! -f "${chrome_nss}/cert9.db" ]; then
+  # --- Chrome / Chromium (NSS): rutas estándar, Snap y Flatpak ---
+  for chrome_nss in \
+      "${TARGET_HOME}/.pki/nssdb" \
+      "${TARGET_HOME}/snap/chromium/current/.pki/nssdb" \
+      "${TARGET_HOME}/.var/app/org.chromium.Chromium/.pki/nssdb"; do
+    if [ -f "${chrome_nss}/cert9.db" ]; then
+      nss_add_cert "sql:${chrome_nss}" "Chrome/Chromium"
+      chrome_found=1
+    fi
+  done
+  if [ "$chrome_found" -eq 0 ]; then
+    chrome_nss="${TARGET_HOME}/.pki/nssdb"
     run_as_target mkdir -p "${chrome_nss}" 2>/dev/null || true
     run_as_target certutil -d "sql:${chrome_nss}" -N --empty-password >/dev/null 2>&1 || true
-  fi
-  if [ -f "${chrome_nss}/cert9.db" ]; then
-    nss_add_cert "sql:${chrome_nss}" "Chrome/Chromium (~/.pki/nssdb)"
-  else
-    log_warn "No se pudo crear/preparar la base NSS de Chrome/Chromium."
+    if [ -f "${chrome_nss}/cert9.db" ]; then
+      nss_add_cert "sql:${chrome_nss}" "Chrome/Chromium (~/.pki/nssdb)"
+    else
+      log_warn "No se pudo preparar la base NSS de Chrome/Chromium."
+    fi
   fi
 
-  # --- Firefox (NSS por perfil en ~/.mozilla/firefox/*/) ---
-  ff_dir="${TARGET_HOME}/.mozilla/firefox"
-  if [ -d "$ff_dir" ]; then
+  # --- Firefox (NSS por perfil): incluye rutas de Snap y Flatpak ---
+  for ff_dir in \
+      "${TARGET_HOME}/.mozilla/firefox" \
+      "${TARGET_HOME}/snap/firefox/common/.mozilla/firefox" \
+      "${TARGET_HOME}/.var/app/org.mozilla.firefox/.mozilla/firefox"; do
+    [ -d "$ff_dir" ] || continue
     for prof in "$ff_dir"/*/; do
       [ -d "$prof" ] || continue
       prof="${prof%/}"
@@ -180,9 +204,9 @@ import_browsers() {
         found_ff=1
       fi
     done
-  fi
+  done
   if [ "$found_ff" -eq 0 ]; then
-    log_info "No se encontraron perfiles de Firefox con certificados para ${TARGET_USER}."
+    log_info "No se encontraron perfiles de Firefox con almacén de certificados para ${TARGET_USER}."
   fi
 
   # Si se ejecutó como root sin poder cambiar de usuario, ajustar propietario.
@@ -392,7 +416,9 @@ if [ -f "$CERT_DEST" ]; then
   EXISTING_FP="$(openssl x509 -in "$CERT_DEST" -noout -fingerprint -sha256 2>/dev/null \
     | sed -e 's/^.*=//' -e 's/://g' | tr 'A-F' 'a-f' || true)"
   if [ "$EXISTING_FP" = "$EXPECTED_FP" ]; then
-    log_ok "El certificado ya está instalado en ${CERT_DEST}. No se realizan cambios."
+    log_ok "El certificado ya está instalado en ${CERT_DEST}. No se reinstala en el sistema."
+    # Aunque ya esté en el sistema, ofrecer importarlo en los navegadores.
+    maybe_import_browsers
     exit "$EXIT_OK"
   fi
   log_warn "Existe un archivo en ${CERT_DEST} con huella distinta. Se sobrescribirá."
