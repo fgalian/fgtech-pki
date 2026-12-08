@@ -1,4 +1,4 @@
-﻿<#
+﻿﻿<#
 .SYNOPSIS
     Instala el certificado raíz de FG Tech Software (FG Tech Software Root CA)
     en el almacén de entidades de certificación raíz de confianza de Windows.
@@ -32,6 +32,12 @@
     En modo interactivo se pregunta igualmente si no se especifica este parámetro.
     Requiere privilegios de administrador.
 
+.PARAMETER TestUrl
+    URL HTTPS opcional para comprobar la conexión con la validación TLS activa.
+.PARAMETER Version
+    Muestra la versión del instalador.
+.PARAMETER Help
+    Muestra la ayuda completa.
 .PARAMETER CertificateUrl
     URL alternativa de descarga (debe ser HTTPS).
 
@@ -45,8 +51,8 @@
 
 .NOTES
     Proyecto    : fgtech-pki
-    Versión     : 0.2
-    Fecha       : 20261207
+    Versión     : 0.3
+    Fecha       : 20261208
     Programador : Francisco Javier Sánchez Galián
     Web         : https://fgtech.es
     Códigos de salida:
@@ -58,6 +64,8 @@
         5 Certificado fuera de su periodo de validez
         6 Error de descarga / red / TLS
         7 Cancelado por el usuario
+        9 Error de configuración de navegadores
+       10 Error en la prueba HTTPS
 #>
 [CmdletBinding()]
 param(
@@ -70,8 +78,17 @@ param(
 
     [switch]$ImportBrowsers,
 
+    [string]$TestUrl,
+
+    [switch]$Version,
+
+    [switch]$Help,
+
     [string]$CertificateUrl = 'https://raw.githubusercontent.com/fgalian/fgtech-pki/main/certificates/fgtech-root-ca.cer'
 )
+
+if ($Version) { Write-Output 'install-windows.ps1 0.3'; exit 0 }
+if ($Help) { Get-Help -Full $MyInvocation.MyCommand.Path; exit 0 }
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -91,6 +108,11 @@ $script:ExitNotCa        = 4
 $script:ExitNotValid     = 5
 $script:ExitDownload     = 6
 $script:ExitCancelled    = 7
+$script:ExitBrowser      = 9
+$script:ExitTls          = 10
+$script:BrowserResult    = 'No solicitado'
+$script:SystemResult     = 'No verificado'
+$script:TlsResult        = 'No solicitado' 
 
 # -----------------------------------------------------------------------------
 #  Funciones de presentación (mensajes en español)
@@ -99,7 +121,7 @@ function Write-Banner {
     Write-Host ''
     Write-Host '==============================================================' -ForegroundColor Cyan
     Write-Host '  Instalador del certificado raíz de FG Tech Software' -ForegroundColor Cyan
-    Write-Host '  FG Tech Software Root CA  ·  https://fgtech.es' -ForegroundColor Cyan
+    Write-Host '  Versión 0.3 · FG Tech Software Root CA · https://fgtech.es' -ForegroundColor Cyan
     Write-Host '==============================================================' -ForegroundColor Cyan
     Write-Host ''
 }
@@ -150,6 +172,59 @@ function Test-IsAdmin {
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [System.Security.Principal.WindowsPrincipal]::new($identity)
     return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Verifica la autofirma mediante CryptoAPI, sin instalar previamente la CA.
+function Test-RootSignature {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+    if (-not ('FgtechPki.NativeCrypto' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace FgtechPki {
+    public static class NativeCrypto {
+        [DllImport("crypt32.dll", SetLastError=true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CryptVerifyCertificateSignatureEx(
+            IntPtr provider, uint encoding, uint subjectType, IntPtr subject,
+            uint issuerType, IntPtr issuer, uint flags, IntPtr extra);
+    }
+}
+'@
+    }
+    # X509_ASN_ENCODING=1, SUBJECT_CERT=2, ISSUER_CERT=2.
+    return [FgtechPki.NativeCrypto]::CryptVerifyCertificateSignatureEx(
+        [IntPtr]::Zero, 1, 2, $Certificate.Handle, 2, $Certificate.Handle,
+        0, [IntPtr]::Zero)
+}
+
+function Assert-NotDisallowed {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+    foreach ($location in @('LocalMachine', 'CurrentUser')) {
+        foreach ($blocked in @(Get-ChildItem -LiteralPath "Cert:\$location\Disallowed" -ErrorAction Stop)) {
+            if ((Get-Sha256Fingerprint $blocked) -eq $script:ExpectedFingerprint) {
+                Fail $script:ExitBadCert "La CA figura en Cert:\$location\Disallowed. No se modificará ese almacén."
+            }
+        }
+    }
+}
+
+function Assert-EffectiveTrust {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+    $chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new(($Store -eq 'LocalMachine'))
+    try {
+        # La CA privada no necesita consultar revocación para esta prueba local.
+        $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+        if (-not $chain.Build($Certificate)) {
+            $detail = ($chain.ChainStatus | ForEach-Object { $_.StatusInformation.Trim() }) -join '; '
+            Fail $script:ExitGeneric "Windows no reconoce la CA como confiable: $detail"
+        }
+        $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate
+        if ((Get-Sha256Fingerprint $root) -ne $script:ExpectedFingerprint) {
+            Fail $script:ExitGeneric 'La cadena termina en una CA diferente de la esperada.'
+        }
+    }
+    finally { $chain.Dispose() }
 }
 
 # Muestra un resumen del certificado (modo detallado).
@@ -215,24 +290,44 @@ function Set-FirefoxPolicy {
 
     $doc = $null
     if (Test-Path $policyFile) {
-        try { $doc = Get-Content -LiteralPath $policyFile -Raw | ConvertFrom-Json } catch { $doc = $null }
+        try { $doc = Get-Content -LiteralPath $policyFile -Raw | ConvertFrom-Json -ErrorAction Stop } catch { throw "policies.json existente ilegible; se conserva sin cambios: $($_.Exception.Message)" }
+        if ($null -eq $doc -or $doc -isnot [pscustomobject]) { throw 'policies.json existente no contiene un objeto JSON válido.' }
     }
     if ($null -eq $doc) { $doc = [pscustomobject]@{} }
-    if (-not ($doc.PSObject.Properties.Name -contains 'policies')) {
+    if (-not ($null -ne $doc.PSObject.Properties['policies'])) {
         $doc | Add-Member -NotePropertyName 'policies' -NotePropertyValue ([pscustomobject]@{}) -Force
     }
-    if (-not ($doc.policies.PSObject.Properties.Name -contains 'Certificates')) {
+    if ($doc.policies -isnot [pscustomobject]) { throw 'La propiedad policies no es un objeto JSON válido.' }
+    if (-not ($null -ne $doc.policies.PSObject.Properties['Certificates'])) {
         $doc.policies | Add-Member -NotePropertyName 'Certificates' -NotePropertyValue ([pscustomobject]@{}) -Force
     }
+    if ($doc.policies.Certificates -isnot [pscustomobject]) { throw 'Certificates no es un objeto JSON válido.' }
     $install = @()
-    if ($doc.policies.Certificates.PSObject.Properties.Name -contains 'Install') {
+    if ($null -ne $doc.policies.Certificates.PSObject.Properties['Install']) {
         $install = @($doc.policies.Certificates.Install)
     }
     if (-not ($install -contains $CertPemPath)) { $install += $CertPemPath }
     $doc.policies.Certificates | Add-Member -NotePropertyName 'Install' -NotePropertyValue $install -Force
 
-    $json = $doc | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($policyFile, $json, [System.Text.UTF8Encoding]::new($false))
+    $json = $doc | ConvertTo-Json -Depth 100
+    $tempPolicy = Join-Path $distDir ('.fgtech-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [System.IO.File]::WriteAllText($tempPolicy, $json, [System.Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $policyFile) {
+            $backup = $policyFile + '.fgtech-' + [Guid]::NewGuid().ToString('N') + '.bak'
+            [System.IO.File]::Replace($tempPolicy, $policyFile, $backup)
+            Write-Info "Copia de seguridad de políticas: $backup"
+        } else {
+            [System.IO.File]::Move($tempPolicy, $policyFile)
+        }
+        $check = Get-Content -LiteralPath $policyFile -Raw | ConvertFrom-Json -ErrorAction Stop
+        if (@($check.policies.Certificates.Install) -notcontains $CertPemPath) {
+            throw 'La política escrita no contiene la ruta del certificado.'
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPolicy) { Remove-Item -LiteralPath $tempPolicy -Force }
+    }
 }
 
 # Importa el certificado en los navegadores (según flag/prompt).
@@ -240,7 +335,7 @@ function Invoke-BrowserImport {
     param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
 
     Write-Step 'Navegadores'
-    Write-Info 'Chrome y Edge usan el almacén de certificados de Windows: ya confían en este certificado.'
+    Write-Info 'Chrome y Edge usan las CA locales de Windows; la conexión real depende también del certificado del servidor y las políticas del navegador.'
 
     $do = $false
     if ($ImportBrowsers) { $do = $true }
@@ -255,10 +350,10 @@ function Invoke-BrowserImport {
     if (-not $do) { return }
 
     $ffDir = Get-FirefoxInstallDir
-    if (-not $ffDir) { Write-Warn 'No se detectó Mozilla Firefox instalado; se omite.'; return }
+    if (-not $ffDir) { $script:BrowserResult = 'Omitido: Firefox no detectado'; Write-Warn $script:BrowserResult; return }
     if (-not (Test-IsAdmin)) {
-        Write-Warn 'La configuración de Firefox requiere privilegios de administrador; se omite.'
-        return
+        $script:BrowserResult = 'Error: se requieren privilegios de administrador'
+        Fail $script:ExitBrowser $script:BrowserResult
     }
 
     try {
@@ -268,10 +363,12 @@ function Invoke-BrowserImport {
         Export-CertificatePem -Certificate $Certificate -Path $pemPath
         Set-FirefoxPolicy -FirefoxDir $ffDir -CertPemPath $pemPath
         Write-Ok "Firefox configurado para confiar en el certificado (política en $(Join-Path $ffDir 'distribution\policies.json'))."
-        Write-Info 'El certificado se aplicará al reiniciar Firefox.'
+        $script:BrowserResult = 'Política escrita y verificada; pendiente de aplicación en Firefox'
+        Write-Info 'Reinicie Firefox y compruebe about:policies y el gestor de certificados.'
     }
     catch {
-        Write-Warn "No se pudo configurar Firefox: $($_.Exception.Message)"
+        $script:BrowserResult = "Error: $($_.Exception.Message)"
+        Fail $script:ExitBrowser "No se pudo configurar Firefox: $($_.Exception.Message)"
     }
 }
 
@@ -282,6 +379,8 @@ function Invoke-BrowserImport {
 Write-Banner
 $exitCode = $script:ExitOk
 $tempFile = $null
+$cert = $null
+$oldTls = [Net.ServicePointManager]::SecurityProtocol
 
 try {
     # -------------------------------------------------------------------------
@@ -306,7 +405,9 @@ try {
         Fail $script:ExitDownload "La URL debe usar HTTPS: $CertificateUrl"
     }
     # Forzar TLS 1.2+ (PowerShell 5.1 puede usar TLS 1.0 por defecto).
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    if ($PSVersionTable.PSVersion.Major -eq 5) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
     $tempFile = Join-Path ([System.IO.Path]::GetTempPath()) ("fgtech-root-ca-" + [Guid]::NewGuid().ToString('N') + '.cer')
     try {
         Invoke-WebRequest -Uri $CertificateUrl -OutFile $tempFile -UseBasicParsing -MaximumRedirection 5
@@ -367,7 +468,11 @@ try {
     if (-not ($ku.KeyUsages -band [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign)) {
         Fail $script:ExitNotCa 'El certificado no permite la firma de certificados (Key Usage sin Certificate Sign).'
     }
-    Write-Ok 'El certificado es una autoridad certificadora raíz válida.'
+    if ($cert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne $script:ExpectedSubjectCN) {
+        Fail $script:ExitNotCa 'Common Name distinto del esperado.'
+    }
+    if (-not (Test-RootSignature $cert)) { Fail $script:ExitNotCa 'La autofirma criptográfica no es válida.' }
+    Write-Ok 'CA raíz y autofirma criptográfica verificadas.'
 
     # -------------------------------------------------------------------------
     #  Verificación 3: periodo de validez
@@ -392,16 +497,13 @@ try {
     #  Detección de instalación previa (idempotencia)
     # -------------------------------------------------------------------------
     Write-Step 'Comprobando si el certificado ya está instalado...'
+    Assert-NotDisallowed $cert
     $storePath = "Cert:\$Store\Root"
-    $existing = Get-ChildItem -Path $storePath -ErrorAction SilentlyContinue |
-        Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
+    $existing = Get-ChildItem -Path $storePath -ErrorAction Stop |
+        Where-Object { (Get-Sha256Fingerprint $_) -eq $script:ExpectedFingerprint }
     if ($existing) {
-        Write-Ok "El certificado ya está instalado en $storePath. No se realizan cambios."
-        # Aun así, permitir configurar el navegador Firefox si procede.
-        Invoke-BrowserImport -Certificate $cert
-        $exitCode = $script:ExitOk
-        return
-    }
+        Write-Ok "El certificado ya está instalado en $storePath. Se verificará igualmente."
+    } else {
     Write-Info 'El certificado no estaba instalado previamente.'
 
     # -------------------------------------------------------------------------
@@ -431,20 +533,51 @@ try {
         $x509Store.Close()
     }
     Write-Ok 'Certificado agregado al almacén.'
+    } # Fin de instalación nueva
+
 
     # -------------------------------------------------------------------------
     #  Verificación final de la instalación
     # -------------------------------------------------------------------------
     Write-Step 'Verificando la instalación...'
-    $installed = Get-ChildItem -Path $storePath -ErrorAction SilentlyContinue |
-        Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
+    $installed = Get-ChildItem -Path $storePath -ErrorAction Stop |
+        Where-Object { (Get-Sha256Fingerprint $_) -eq $script:ExpectedFingerprint }
     if (-not $installed) {
         Fail $script:ExitGeneric 'La verificación posterior a la instalación ha fallado: el certificado no está presente.'
     }
-    Write-Ok 'Instalación verificada correctamente.'
+    Assert-EffectiveTrust $cert
+    $script:SystemResult = 'Verificado'
+    Write-Ok 'Instalación y confianza efectiva de Windows verificadas.'
 
     # Importación opcional en navegadores (Firefox vía política; Chrome/Edge ya cubiertos)
     Invoke-BrowserImport -Certificate $cert
+
+    if ($TestUrl) {
+        Write-Step "Probando HTTPS: $TestUrl"
+        try {
+            $uri = [Uri]$TestUrl
+            if (-not $uri.IsAbsoluteUri -or $uri.Scheme -ne 'https') { throw 'La URL de prueba debe utilizar HTTPS.' }
+            # No desactiva la validación TLS. No sigue redirecciones.
+            $request = [Net.HttpWebRequest]::Create($uri)
+            $request.Method = 'GET'
+            $request.AllowAutoRedirect = $false
+            $request.Timeout = 15000
+            $request.ReadWriteTimeout = 15000
+            $response = $null
+            try { $response = $request.GetResponse() }
+            catch [Net.WebException] {
+                if ($_.Exception.Status -ne [Net.WebExceptionStatus]::ProtocolError -or $null -eq $_.Exception.Response) { throw }
+                $response = $_.Exception.Response
+            }
+            try {
+                $script:TlsResult = "TLS verificado; HTTP $([int]$response.StatusCode)"
+                Write-Ok $script:TlsResult
+            } finally { if ($null -ne $response) { $response.Dispose() } }
+        } catch {
+            $script:TlsResult = "Error: $($_.Exception.Message)"
+            Fail $script:ExitTls $script:TlsResult
+        }
+    }
 
     Write-Host ''
     Write-Host 'Instalación completada con éxito.' -ForegroundColor Green
@@ -459,6 +592,14 @@ catch {
     if ($null -ne $code) { $exitCode = [int]$code } else { $exitCode = $script:ExitGeneric }
 }
 finally {
+    Write-Host ''
+    Write-Host '================ RESUMEN DE INSTALACIÓN ================' -ForegroundColor Cyan
+    Write-Info "Sistema   : $script:SystemResult"
+    Write-Info "Firefox   : $script:BrowserResult"
+    Write-Info "Prueba TLS: $script:TlsResult"
+    Write-Info "Código de salida: $exitCode"
+    if ($null -ne $cert) { $cert.Dispose() }
+    [Net.ServicePointManager]::SecurityProtocol = $oldTls
     # Eliminación de archivos temporales en cualquier caso
     if ($tempFile -and (Test-Path -LiteralPath $tempFile)) {
         Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
@@ -466,4 +607,3 @@ finally {
 }
 
 exit $exitCode
-
